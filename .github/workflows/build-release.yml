@@ -1,0 +1,172 @@
+# JNJ Stock 데스크톱 앱 빌드·배포.
+#
+# 소스는 비공개 저장소(jinnayoung/jnj-stock)에 있고, 빌드는 이 공개 저장소에서 하며, 설치 파일과 latest.json은
+# 배포 저장소(jinnayoung/jnj-stock-releases)의 Release에 올린다. 공개 저장소의 Actions는 macOS 러너도
+# 무료라서 빌드를 여기로 옮겼다(비공개 저장소는 macOS 시간이 10배로 계산돼 릴리스 몇 번에 월 한도를 다 썼다).
+# 소스 저장소에 v* 태그를 푸시하면 그 저장소의 워크플로가 repository_dispatch(release)로 이 워크플로를
+# 부른다. 수동 실행(workflow_dispatch)은 저장소에 쓰기 권한이 있는 사람만 할 수 있다.
+#
+# 이 저장소는 공개이므로 빌드 로그도 공개된다:
+#   - 소스 내용이나 비밀값을 로그에 찍지 않는다(set -x 금지, PyInstaller 로그는 WARN 이상만).
+#   - pull_request 계열 트리거를 두지 않는다 — 외부인이 이 워크플로를 실행해 Secrets에 닿을 수 없게.
+#   - 소스 체크아웃 토큰은 저장하지 않는다(persist-credentials: false).
+#
+# Secrets(이 저장소):
+#   SOURCE_TOKEN                       jinnayoung/jnj-stock 읽기 전용 fine-grained PAT(Contents: Read-only)
+#   RELEASES_TOKEN                     jnj-stock-releases에 Release를 올릴 fine-grained PAT(Contents: Read and write).
+#                                      기본 GITHUB_TOKEN은 이 저장소에만 쓸 수 있다.
+#   TAURI_SIGNING_PRIVATE_KEY          업데이트 서명 키
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD 키 비밀번호(없으면 비워 둠)
+#   ERROR_REPORT_TOKEN                 오류 자동 보고 토큰(앱 안에 들어감 — 오류 저장소 Issues 권한만)
+# Variables: ERROR_REPORT_REPO (오류 보고용 비공개 저장소 owner/name)
+name: build-release
+
+on:
+  repository_dispatch:
+    types: [release]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "소스 저장소의 태그 (예: v0.1.13)"
+        required: true
+      dry_run:
+        description: "빌드만 하고 Release에 올리지 않음"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read # Release는 RELEASES_TOKEN으로 다른 저장소에 올린다
+
+concurrency:
+  group: build-release
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.client_payload.tag || inputs.tag }}
+  DRY_RUN: ${{ inputs.dry_run || false }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate tag
+        run: |
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::태그 형식이 아닙니다: '$TAG'"; exit 1 ;;
+          esac
+          if printf '%s' "$TAG" | grep -q '[^v0-9.]'; then echo "::error::태그 형식이 아닙니다: '$TAG'"; exit 1; fi
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest # Apple Silicon (arm64)
+          # Intel Mac (x64). PyInstaller 백엔드는 교차 컴파일이 안 돼서 Intel 러너에서 따로 빌드한다.
+          # GitHub의 마지막 Intel 러너 이미지 — 지원이 끝나면(2027-08 예정) 이 줄을 빼야 한다.
+          - os: macos-15-intel
+          - os: windows-latest # x64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: jinnayoung/jnj-stock
+          ref: ${{ env.TAG }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Set app version from tag
+        run: |
+          VERSION="${TAG#v}"
+          node -e "const f='desktop/src-tauri/tauri.conf.json';const fs=require('fs');const c=JSON.parse(fs.readFileSync(f));c.version=process.argv[1];fs.writeFileSync(f,JSON.stringify(c,null,2))" "$VERSION"
+
+      - name: Install JS dependencies
+        run: |
+          npm ci --prefix frontend --no-audit --no-fund
+          npm ci --prefix desktop --no-audit --no-fund
+
+      - name: Write error report config
+        env:
+          ERROR_REPORT_REPO: ${{ vars.ERROR_REPORT_REPO }}
+          ERROR_REPORT_TOKEN: ${{ secrets.ERROR_REPORT_TOKEN }}
+        run: |
+          if [ -n "$ERROR_REPORT_REPO" ] && [ -n "$ERROR_REPORT_TOKEN" ]; then
+            python -c "import json,os;json.dump({'repo':os.environ['ERROR_REPORT_REPO'],'token':os.environ['ERROR_REPORT_TOKEN']},open('backend/error_report.json','w'))"
+          else
+            echo "::warning::ERROR_REPORT_REPO/ERROR_REPORT_TOKEN이 없어 오류 자동 보고 없이 빌드합니다"
+          fi
+
+      - name: Build backend executable and place sidecar
+        env:
+          PYTHON: python
+          PYINSTALLER_LOG_LEVEL: WARN # 공개 로그에 모듈 목록을 남기지 않게
+        run: |
+          ./scripts/build-desktop-backend.sh
+          TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+          EXT=""; case "$TRIPLE" in *windows*) EXT=".exe" ;; esac
+          cp "backend/dist/jnj-stock-backend$EXT" "desktop/src-tauri/binaries/jnj-stock-backend-$TRIPLE$EXT"
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: desktop
+          owner: jinnayoung
+          repo: jnj-stock-releases
+          # dry_run이면 태그를 주지 않는다 — tauri-action이 빌드만 하고 Release에는 올리지 않는다
+          tagName: ${{ env.DRY_RUN != 'true' && env.TAG || '' }}
+          releaseCommitish: main
+          releaseName: "JNJ Stock ${{ env.TAG }}"
+          releaseBody: "설치: macOS는 .dmg, Windows는 -setup.exe. 이미 설치돼 있으면 앱이 자동으로 업데이트를 알려준다."
+          # 초안으로 올리고, 모든 OS 빌드가 끝난 뒤 아래 publish 작업이 공개한다. 바로 공개하면 먼저 끝난
+          # OS의 항목만 든 latest.json이 '최신'이 되어, 나머지 OS의 앱에서 업데이트 확인이 그동안 실패한다.
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true
+
+  publish:
+    needs: build
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: jinnayoung/jnj-stock
+          ref: ${{ env.TAG }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: scripts/make-latest-json.py
+          sparse-checkout-cone-mode: false
+
+      # OS별 빌드가 latest.json을 동시에 고쳐 올리다 한쪽 항목이 사라질 수 있어, 서명 파일에서 다시 만든다
+      - name: Rebuild latest.json from the uploaded signatures
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: python3 scripts/make-latest-json.py "$TAG" --repo jinnayoung/jnj-stock-releases --upload
+
+      - name: Publish the release once every platform is uploaded
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: gh release edit "$TAG" --repo jinnayoung/jnj-stock-releases --draft=false --latest
