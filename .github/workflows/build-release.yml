@@ -166,6 +166,23 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
         run: python3 scripts/make-latest-json.py "$TAG" --repo jinnayoung/jnj-stock-releases --upload
 
+      # 다운로드 안내 페이지(jnj-stock-releases의 GitHub Pages)가 쓰는, 버전이 바뀌어도 그대로인 이름의 사본.
+      # releases/latest/download/<이름> 링크가 늘 최신 설치 파일을 가리키게 한다.
+      - name: Upload copies with version-independent names
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          set -euo pipefail
+          R=jinnayoung/jnj-stock-releases
+          d="$(mktemp -d)"
+          gh release download "$TAG" --repo "$R" --dir "$d" \
+            --pattern "*_aarch64.dmg" --pattern "*_x64.dmg" --pattern "*_x64-setup.exe"
+          cp "$d"/*_aarch64.dmg "$d/JNJ-Stock-mac-apple-silicon.dmg"
+          cp "$d"/*_x64.dmg "$d/JNJ-Stock-mac-intel.dmg"
+          cp "$d"/*_x64-setup.exe "$d/JNJ-Stock-windows-setup.exe"
+          gh release upload "$TAG" --repo "$R" --clobber \
+            "$d/JNJ-Stock-mac-apple-silicon.dmg" "$d/JNJ-Stock-mac-intel.dmg" "$d/JNJ-Stock-windows-setup.exe"
+
       - name: Publish the release once every platform is uploaded
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
